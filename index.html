@@ -1,0 +1,1728 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover, shrink-to-fit=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1e3a24">
+<title>DOT ESCAPE</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: none; }
+  html, body {
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    background: #152416;
+    touch-action: none;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+    font-family: Trebuchet MS, Segoe UI, Helvetica, Arial, sans-serif;
+  }
+  canvas {
+    position: fixed;
+    top: 0; left: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    touch-action: none;
+    cursor: default;
+    z-index: 1;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function () {
+  "use strict";
+
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  let W = 0, H = 0, dpr = 1, cssW = 0, cssH = 0;
+  let groundCanvas = null;
+  let groundSeed = 42;
+
+  const STORAGE_BEST = "dotEscapeBest";
+  const STORAGE_MUTE = "dotEscapeMuted";
+
+  function storageGet(k, fallback) {
+    try {
+      const v = localStorage.getItem(k);
+      return v == null ? fallback : v;
+    } catch (e) { return fallback; }
+  }
+  function storageSet(k, v) {
+    try { localStorage.setItem(k, v); } catch (e) {}
+  }
+
+  let state = "menu"; // menu | play | over
+  let time = 0;
+  let best = parseFloat(storageGet(STORAGE_BEST, "0") || "0") || 0;
+  let shake = 0;
+  let flash = 0;
+  let camX = 0, camY = 0;
+  let overTimer = 0;
+  let startPulse = 0;
+
+  const player = {
+    x: 0, y: 0, vx: 0, vy: 0,
+    r: 8,
+    speed: 280,
+    baseSpeed: 280,
+    trail: [],
+    shield: 0,
+    boost: 0,
+    alive: true,
+    angle: 0
+  };
+
+  let feet = [];
+  let particles = [];
+  let pickups = [];
+  let decorations = [];
+  let nextStompIn = 0.6;
+  let nextPickupIn = 7;
+  let walkSweepIn = 18;
+  let walkSweepActive = false;
+  let difficulty = 0;
+  let lastFootSide = 0;
+  let stompCount = 0;
+
+  // Input
+  const keys = Object.create(null);
+  const joy = {
+    active: false,
+    pointerId: null,
+    ox: 0, oy: 0,
+    x: 0, y: 0,
+    dx: 0, dy: 0,
+    visible: false
+  };
+  let isTouch = false;
+  let muteBtn = { x: 0, y: 0, r: 22 };
+  let muted = storageGet(STORAGE_MUTE, "0") === "1";
+  let audioCtx = null;
+  let pendingStart = false;
+
+  // ---------- Audio (created only after a user tap; never blocks gameplay) ----------
+  function ensureAudio() {
+    try {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        audioCtx = new AC();
+      }
+      if (audioCtx && audioCtx.state === "suspended") {
+        const p = audioCtx.resume();
+        if (p && typeof p.catch === "function") p.catch(function () {});
+      }
+    } catch (e) {
+      /* Permissions-Policy autoplay=() or blocked WebAudio must not stop the game */
+    }
+  }
+
+  function playTone(freq, dur, type, vol, slide, filterFreq) {
+    if (muted || !audioCtx) return;
+    try {
+    const t = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    const filter = audioCtx.createBiquadFilter();
+    osc.type = type || "sine";
+    osc.frequency.setValueAtTime(freq, t);
+    if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slide), t + dur);
+    filter.type = "lowpass";
+    filter.frequency.value = filterFreq || 1200;
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+    } catch (e) {}
+  }
+
+  function playNoise(dur, vol, cutoff, startCut) {
+    if (muted || !audioCtx) return;
+    try {
+    const t = audioCtx.currentTime;
+    const n = Math.floor(audioCtx.sampleRate * dur);
+    const buf = audioCtx.createBuffer(1, n, audioCtx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(startCut || cutoff, t);
+    filter.frequency.exponentialRampToValueAtTime(Math.max(40, cutoff), t + dur);
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(vol, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+    src.start(t);
+    } catch (e) {}
+  }
+
+  function sfxStomp() {
+    playNoise(0.28, 0.55, 180, 900);
+    playTone(90, 0.32, "sine", 0.45, 32, 400);
+    playTone(48, 0.4, "triangle", 0.25, 22, 200);
+  }
+  function sfxWarn() {
+    playTone(520, 0.08, "square", 0.04, 380, 2000);
+  }
+  function sfxPickup() {
+    playTone(660, 0.1, "sine", 0.18, 990, 4000);
+    playTone(880, 0.16, "sine", 0.12, 1320, 4000);
+  }
+  function sfxShield() {
+    playTone(300, 0.15, "triangle", 0.2, 180, 2000);
+    playNoise(0.2, 0.2, 600, 2000);
+  }
+  function sfxSmush() {
+    playNoise(0.5, 0.6, 140, 700);
+    playTone(70, 0.5, "sine", 0.5, 18, 300);
+    playTone(140, 0.25, "square", 0.08, 40, 400);
+  }
+  function sfxStart() {
+    playTone(392, 0.1, "sine", 0.12, 523, 3000);
+    playTone(523, 0.18, "sine", 0.12, 784, 3000);
+  }
+
+  // ---------- Helpers ----------
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function randi(a, b) { return (Math.random() * (b - a + 1) + a) | 0; }
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function dist(ax, ay, bx, by) {
+    const dx = ax - bx, dy = ay - by;
+    return Math.hypot(dx, dy);
+  }
+  function ang(ax, ay, bx, by) { return Math.atan2(by - ay, bx - ax); }
+
+  function hashed(i, j, s) {
+    let n = (i * 374761393 + j * 668265263 + s * 1274126177) | 0;
+    n = (n ^ (n >>> 13)) * 1274126177;
+    n = n ^ (n >>> 16);
+    return (n >>> 0) / 4294967295;
+  }
+
+  // ---------- Layout / resize ----------
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    cssW = window.innerWidth;
+    cssH = window.innerHeight;
+    W = Math.max(1, Math.round(cssW * dpr));
+    H = Math.max(1, Math.round(cssH * dpr));
+    canvas.width = W;
+    canvas.height = H;
+    canvas.style.width = cssW + "px";
+    canvas.style.height = cssH + "px";
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    buildGround();
+    muteBtn.x = cssW - 28 - Math.max(10, getSafe("right"));
+    muteBtn.y = 28 + Math.max(10, getSafe("top"));
+  }
+
+  function getSafe(side) {
+    // env() isn't readable from JS reliably; use modest padding
+    const vv = window.visualViewport;
+    if (!vv) return 8;
+    if (side === "top") return Math.max(8, vv.offsetTop || 0);
+    if (side === "bottom") return Math.max(8, (window.innerHeight - vv.height - vv.offsetTop) || 0);
+    return 8;
+  }
+
+  // ---------- Ground & town ----------
+  function buildGround() {
+    const w = Math.max(1, Math.round(cssW));
+    const h = Math.max(1, Math.round(cssH));
+    groundCanvas = document.createElement("canvas");
+    groundCanvas.width = Math.max(1, Math.round(w * Math.min(dpr, 2)));
+    groundCanvas.height = Math.max(1, Math.round(h * Math.min(dpr, 2)));
+    const g = groundCanvas.getContext("2d");
+    const s = groundCanvas.width / w;
+    g.setTransform(s, 0, 0, s, 0, 0);
+
+    // base grass
+    const bg = g.createLinearGradient(0, 0, w, h);
+    bg.addColorStop(0, "#3e7a3a");
+    bg.addColorStop(0.5, "#4a8a42");
+    bg.addColorStop(1, "#357035");
+    g.fillStyle = bg;
+    g.fillRect(0, 0, w, h);
+
+    // subtle noise patches
+    for (let i = 0; i < 1800; i++) {
+      const x = hashed(i, 1, groundSeed) * w;
+      const y = hashed(i, 2, groundSeed) * h;
+      const r = 6 + hashed(i, 3, groundSeed) * 22;
+      const shade = hashed(i, 4, groundSeed);
+      g.fillStyle = shade < 0.5
+        ? "rgba(30,90,28," + (0.08 + shade * 0.12) + ")"
+        : "rgba(200,230,90," + (0.04 + (shade - 0.5) * 0.1) + ")";
+      g.beginPath();
+      g.ellipse(x, y, r, r * 0.7, hashed(i, 5, groundSeed) * Math.PI, 0, Math.PI * 2);
+      g.fill();
+    }
+
+    // grass blades
+    g.lineWidth = 1;
+    for (let i = 0; i < 1400; i++) {
+      const x = hashed(i, 11, groundSeed) * w;
+      const y = hashed(i, 12, groundSeed) * h;
+      const len = 3 + hashed(i, 13, groundSeed) * 6;
+      const a = -0.6 + hashed(i, 14, groundSeed) * 1.2;
+      g.strokeStyle = hashed(i, 15, groundSeed) < 0.5 ? "rgba(20,70,20,0.35)" : "rgba(160,210,70,0.28)";
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x + Math.sin(a) * len, y - len);
+      g.stroke();
+    }
+
+    // roads
+    const cx = w * 0.5, cy = h * 0.5;
+    const roadW = Math.min(w, h) * 0.11;
+    g.save();
+    g.strokeStyle = "#c2b089";
+    g.lineWidth = roadW;
+    g.lineCap = "butt";
+    g.beginPath();
+    g.moveTo(0, cy);
+    g.lineTo(w, cy);
+    g.moveTo(cx, 0);
+    g.lineTo(cx, h);
+    g.stroke();
+
+    // road edge
+    g.strokeStyle = "#a8946a";
+    g.lineWidth = 3;
+    const hw = roadW / 2;
+    g.beginPath();
+    g.moveTo(0, cy - hw); g.lineTo(cx - hw, cy - hw); g.lineTo(cx - hw, 0);
+    g.moveTo(cx + hw, 0); g.lineTo(cx + hw, cy - hw); g.lineTo(w, cy - hw);
+    g.moveTo(0, cy + hw); g.lineTo(cx - hw, cy + hw); g.lineTo(cx - hw, h);
+    g.moveTo(cx + hw, h); g.lineTo(cx + hw, cy + hw); g.lineTo(w, cy + hw);
+    g.stroke();
+
+    // dashed center lines
+    g.setLineDash([16, 14]);
+    g.strokeStyle = "#efe6c8";
+    g.lineWidth = 2.5;
+    g.beginPath();
+    g.moveTo(0, cy);
+    g.lineTo(w, cy);
+    g.moveTo(cx, 0);
+    g.lineTo(cx, h);
+    g.stroke();
+    g.setLineDash([]);
+
+    // crosswalks near center
+    g.fillStyle = "rgba(255,255,240,0.85)";
+    const cw = 8, gap = 8, span = roadW * 0.85;
+    function crosswalk(x, y, horiz) {
+      for (let k = -4; k <= 4; k++) {
+        if (horiz) g.fillRect(x + k * (cw + gap) - cw / 2, y - span / 2, cw, span);
+        else g.fillRect(x - span / 2, y + k * (cw + gap) - cw / 2, span, cw);
+      }
+    }
+    const off = roadW * 0.85;
+    crosswalk(cx - off, cy, false);
+    crosswalk(cx + off, cy, false);
+    crosswalk(cx, cy - off, true);
+    crosswalk(cx, cy + off, true);
+
+    // plaza
+    g.fillStyle = "#d7c6a0";
+    g.beginPath();
+    g.arc(cx, cy, roadW * 0.85, 0, Math.PI * 2);
+    g.fill();
+    g.strokeStyle = "#b9a37a";
+    g.lineWidth = 3;
+    g.stroke();
+
+    // fountain
+    g.fillStyle = "#6fa8c9";
+    g.beginPath();
+    g.arc(cx, cy, roadW * 0.38, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#8ec4dc";
+    g.beginPath();
+    g.arc(cx - 4, cy - 4, roadW * 0.22, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#c9e8f4";
+    g.beginPath();
+    g.arc(cx - 6, cy - 7, roadW * 0.1, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#b9a37a";
+    g.beginPath();
+    g.arc(cx, cy, 6, 0, Math.PI * 2);
+    g.fill();
+
+    // buildings (rooftops) in four quadrants — sizes based on min side so they stay squat
+    const ms = Math.min(w, h);
+    const buildings = [
+      { x: 0.16, y: 0.20, bw: 0.22, bh: 0.16, color: "#c45c4a", accent: "#a34438", chimney: true },
+      { x: 0.82, y: 0.18, bw: 0.18, bh: 0.20, color: "#6b7c92", accent: "#556274", chimney: true },
+      { x: 0.18, y: 0.80, bw: 0.20, bh: 0.15, color: "#d4a056", accent: "#b8863c", chimney: false },
+      { x: 0.80, y: 0.78, bw: 0.24, bh: 0.16, color: "#5e8b6a", accent: "#4a7256", chimney: true },
+      { x: 0.38, y: 0.16, bw: 0.13, bh: 0.12, color: "#8b6aaa", accent: "#6f528c", chimney: false },
+      { x: 0.62, y: 0.82, bw: 0.13, bh: 0.11, color: "#c4784a", accent: "#a25e36", chimney: true }
+    ];
+    buildings.forEach((b, bi) => {
+      const bw = b.bw * ms, bh = b.bh * ms;
+      const bx = b.x * w - bw / 2;
+      const by = b.y * h - bh / 2;
+      // shadow
+      g.fillStyle = "rgba(0,0,0,0.18)";
+      g.fillRect(bx + 6, by + 7, bw, bh);
+      // roof
+      g.fillStyle = b.color;
+      roundRect(g, bx, by, bw, bh, 6);
+      g.fill();
+      // roof edge
+      g.strokeStyle = b.accent;
+      g.lineWidth = 3;
+      g.stroke();
+      // roof ridge / panels
+      g.strokeStyle = "rgba(0,0,0,0.12)";
+      g.lineWidth = 1.5;
+      for (let k = 1; k < 4; k++) {
+        g.beginPath();
+        g.moveTo(bx + (bw * k) / 4, by + 4);
+        g.lineTo(bx + (bw * k) / 4, by + bh - 4);
+        g.stroke();
+      }
+      // skylight
+      g.fillStyle = "rgba(180,220,240,0.55)";
+      g.fillRect(bx + bw * 0.2, by + bh * 0.3, bw * 0.25, bh * 0.22);
+      g.strokeStyle = "rgba(40,40,40,0.3)";
+      g.strokeRect(bx + bw * 0.2, by + bh * 0.3, bw * 0.25, bh * 0.22);
+      if (b.chimney) {
+        g.fillStyle = b.accent;
+        g.fillRect(bx + bw * 0.72, by + bh * 0.18, Math.max(10, bw * 0.1), Math.max(10, bh * 0.14));
+      }
+    });
+
+    // trees
+    function tree(tx, ty, sc) {
+      g.fillStyle = "rgba(0,0,0,0.16)";
+      g.beginPath();
+      g.ellipse(tx + 4, ty + 6, 16 * sc, 11 * sc, 0, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#2d5a28";
+      g.beginPath();
+      g.arc(tx, ty, 16 * sc, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#3c7a36";
+      g.beginPath();
+      g.arc(tx - 5 * sc, ty - 5 * sc, 10 * sc, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#58a04a";
+      g.beginPath();
+      g.arc(tx - 7 * sc, ty - 7 * sc, 5 * sc, 0, Math.PI * 2);
+      g.fill();
+    }
+    const treeSpots = [
+      [0.08, 0.1], [0.3, 0.08], [0.92, 0.08], [0.92, 0.4],
+      [0.07, 0.4], [0.07, 0.9], [0.28, 0.92], [0.5, 0.92],
+      [0.93, 0.92], [0.93, 0.58], [0.42, 0.34], [0.62, 0.34],
+      [0.42, 0.64], [0.62, 0.64], [0.12, 0.58], [0.85, 0.12]
+    ];
+    treeSpots.forEach((p, i) => tree(p[0] * w, p[1] * h, 0.85 + hashed(i, 20, groundSeed) * 0.5));
+
+    // flower beds
+    for (let i = 0; i < 40; i++) {
+      const fx = hashed(i, 30, groundSeed) * w;
+      const fy = hashed(i, 31, groundSeed) * h;
+      // skip roads roughly
+      if (Math.abs(fx - cx) < roadW * 0.7 || Math.abs(fy - cy) < roadW * 0.7) continue;
+      const cols = ["#e85d75", "#f0c44a", "#e8782f", "#d45ecf", "#fff2a8", "#7ad36a"];
+      g.fillStyle = cols[i % cols.length];
+      g.beginPath();
+      g.arc(fx, fy, 2.2, 0, Math.PI * 2);
+      g.fill();
+    }
+
+    // benches
+    g.fillStyle = "#6b4a2a";
+    function bench(bx, by, rot) {
+      g.save();
+      g.translate(bx, by);
+      g.rotate(rot);
+      g.fillRect(-16, -4, 32, 8);
+      g.fillStyle = "#4a3018";
+      g.fillRect(-18, -5, 4, 10);
+      g.fillRect(14, -5, 4, 10);
+      g.restore();
+      g.fillStyle = "#6b4a2a";
+    }
+    bench(cx - roadW * 1.6, cy - roadW * 1.15, 0);
+    bench(cx + roadW * 1.6, cy - roadW * 1.15, 0);
+    bench(cx - roadW * 1.6, cy + roadW * 1.15, 0);
+    bench(cx + roadW * 1.6, cy + roadW * 1.15, 0);
+  }
+
+  function roundRect(c, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.arcTo(x + w, y, x + w, y + h, rr);
+    c.arcTo(x + w, y + h, x, y + h, rr);
+    c.arcTo(x, y + h, x, y, rr);
+    c.arcTo(x, y, x + w, y, rr);
+    c.closePath();
+  }
+
+  // ---------- Game setup ----------
+  function resetGame() {
+    player.x = cssW * 0.5;
+    player.y = cssH * 0.5 + Math.min(cssW, cssH) * 0.12;
+    player.vx = 0;
+    player.vy = 0;
+    player.r = Math.max(7, Math.min(cssW, cssH) * 0.012);
+    player.baseSpeed = Math.min(cssW, cssH) * 0.38;
+    player.speed = player.baseSpeed;
+    player.trail = [];
+    player.shield = 0;
+    player.boost = 0;
+    player.alive = true;
+    player.angle = 0;
+    feet = [];
+    particles = [];
+    pickups = [];
+    time = 0;
+    shake = 0;
+    flash = 0;
+    nextStompIn = 0.85;
+    nextPickupIn = 6 + rand(0, 4);
+    walkSweepIn = 16 + rand(0, 6);
+    walkSweepActive = false;
+    difficulty = 0;
+    lastFootSide = 0;
+    stompCount = 0;
+    overTimer = 0;
+  }
+
+  function startGame() {
+    try { ensureAudio(); } catch (e) {}
+    try { sfxStart(); } catch (e) {}
+    resetGame();
+    state = "play";
+  }
+
+  function gameOver() {
+    if (!player.alive) return;
+    player.alive = false;
+    state = "over";
+    overTimer = 0;
+    sfxSmush();
+    flash = 0.7;
+    shake = 22;
+    if (time > best) {
+      best = time;
+      storageSet(STORAGE_BEST, String(best));
+    }
+    // burst
+    for (let i = 0; i < 40; i++) {
+      const a = rand(0, Math.PI * 2);
+      const sp = rand(40, 280);
+      particles.push({
+        x: player.x, y: player.y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        life: rand(0.4, 0.9), max: 0.9,
+        r: rand(2, 5),
+        color: i % 3 === 0 ? "#ffe566" : (i % 3 === 1 ? "#fff" : "#ff9944"),
+        kind: "spark"
+      });
+    }
+  }
+
+  // ---------- Feet ----------
+  function footSize() {
+    const base = Math.min(cssW, cssH);
+    const grow = 1 + Math.min(0.28, time * 0.006);
+    return {
+      len: base * 0.34 * grow,
+      wid: base * 0.15 * grow
+    };
+  }
+
+  function warningDuration() {
+    // 1.2s -> 0.8s over time, floor ~0.68
+    return clamp(1.15 - time * 0.012, 0.68, 1.2);
+  }
+
+  function maxFeet() {
+    if (time < 12) return 1;
+    if (time < 32) return 2;
+    return 3;
+  }
+
+  function stompInterval() {
+    return clamp(1.55 - time * 0.018, 0.42, 1.55);
+  }
+
+  function predictTarget() {
+    const lead = warningDuration() * rand(0.35, 0.95);
+    const spd = Math.hypot(player.vx, player.vy);
+    let tx = player.x + player.vx * lead;
+    let ty = player.y + player.vy * lead;
+    // randomness: tighter as difficulty rises, still some miss
+    const spread = Math.min(cssW, cssH) * lerp(0.16, 0.08, clamp(time / 60, 0, 1));
+    tx += rand(-spread, spread);
+    ty += rand(-spread, spread);
+    // if player is still, sometimes stomp almost on them
+    if (spd < 20 && Math.random() < 0.55) {
+      tx = player.x + rand(-spread * 0.4, spread * 0.4);
+      ty = player.y + rand(-spread * 0.4, spread * 0.4);
+    }
+    const pad = 30;
+    tx = clamp(tx, pad, cssW - pad);
+    ty = clamp(ty, pad, cssH - pad);
+    return { x: tx, y: ty };
+  }
+
+  function spawnFoot(target, side, angle, style) {
+    const sz = footSize();
+    const isLeft = side != null ? side : (lastFootSide = 1 - lastFootSide);
+    const a = angle != null ? angle : rand(0, Math.PI * 2);
+    const st = style || (Math.random() < 0.55 ? "sneaker" : "boot");
+    feet.push({
+      x: target.x,
+      y: target.y,
+      angle: a,
+      isLeft: !!isLeft,
+      style: st,
+      len: sz.len,
+      wid: sz.wid,
+      phase: "warn", // warn | slam | plant | lift
+      t: 0,
+      warnT: warningDuration(),
+      slamT: 0.13,
+      plantT: rand(0.32, 0.5),
+      liftT: 0.28,
+      warned: false,
+      hit: false
+    });
+    stompCount++;
+  }
+
+  function spawnWalkSweep() {
+    const horizontal = Math.random() < 0.5;
+    const fromStart = Math.random() < 0.5;
+    const steps = 4 + (time > 40 ? 1 : 0);
+    const sz = footSize();
+    let side = lastFootSide;
+    const margin = sz.len * 0.25;
+    for (let i = 0; i < steps; i++) {
+      const u = (i + 0.5) / steps;
+      let x, y, ang0;
+      if (horizontal) {
+        x = lerp(margin, cssW - margin, fromStart ? u : 1 - u);
+        y = clamp(player.y + rand(-cssH * 0.08, cssH * 0.08), margin, cssH - margin);
+        ang0 = fromStart ? Math.PI / 2 : -Math.PI / 2;
+      } else {
+        y = lerp(margin, cssH - margin, fromStart ? u : 1 - u);
+        x = clamp(player.x + rand(-cssW * 0.08, cssW * 0.08), margin, cssW - margin);
+        ang0 = fromStart ? 0 : Math.PI;
+      }
+      side = 1 - side;
+      lastFootSide = side;
+      const delay = i * 0.38;
+      // staggered by starting in a delayed warn with extra t offset via a queue timer
+      const fTarget = { x, y };
+      setTimeoutFoot(fTarget, !!side, ang0 + rand(-0.15, 0.15), delay);
+    }
+  }
+
+  const delayedSpawns = [];
+  function setTimeoutFoot(target, side, angle, delay) {
+    delayedSpawns.push({ target, side, angle, t: delay });
+  }
+
+  function pointInSole(px, py, foot) {
+    // ellipse in foot local space (length along y after rotation)
+    const dx = px - foot.x;
+    const dy = py - foot.y;
+    const c = Math.cos(-foot.angle);
+    const s = Math.sin(-foot.angle);
+    const lx = dx * c - dy * s;
+    const ly = dx * s + dy * c;
+    const rx = foot.wid * 0.5 * 0.92;
+    const ry = foot.len * 0.5 * 0.92;
+    return (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry) <= 1;
+  }
+
+  function spawnImpactParticles(foot) {
+    const n = 28;
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, Math.PI * 2);
+      const edge = 0.6 + Math.random() * 0.4;
+      const ex = Math.cos(a) * foot.wid * 0.5 * edge;
+      const ey = Math.sin(a) * foot.len * 0.5 * edge;
+      const c = Math.cos(foot.angle), s = Math.sin(foot.angle);
+      const wx = foot.x + ex * c - ey * s;
+      const wy = foot.y + ex * s + ey * c;
+      const sp = rand(80, 260);
+      particles.push({
+        x: wx, y: wy,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - rand(20, 80),
+        life: rand(0.35, 0.7), max: 0.7,
+        r: rand(3, 8),
+        color: Math.random() < 0.5 ? "rgba(196,176,120,0.9)" : "rgba(230,220,180,0.85)",
+        kind: "dust"
+      });
+    }
+    // residual rings
+    particles.push({
+      x: foot.x, y: foot.y, vx: 0, vy: 0,
+      life: 0.35, max: 0.35, r: foot.wid * 0.4,
+      color: "rgba(255,255,255,0.4)", kind: "ring",
+      grow: foot.len * 0.9, angle: foot.angle, aspect: foot.len / foot.wid
+    });
+  }
+
+  // ---------- Pickups ----------
+  function spawnPickup() {
+    if (pickups.length >= 2) return;
+    const kind = Math.random() < 0.5 ? "speed" : "shield";
+    let x, y, ok = false;
+    for (let tries = 0; tries < 20; tries++) {
+      x = rand(cssW * 0.1, cssW * 0.9);
+      y = rand(cssH * 0.12, cssH * 0.88);
+      if (dist(x, y, player.x, player.y) > 80) { ok = true; break; }
+    }
+    if (!ok) return;
+    pickups.push({ x, y, kind, t: 0, life: 12, taken: false });
+  }
+
+  // ---------- Update ----------
+  function update(dt) {
+    startPulse += dt;
+    // delayed walk-sweep feet
+    for (let i = delayedSpawns.length - 1; i >= 0; i--) {
+      delayedSpawns[i].t -= dt;
+      if (delayedSpawns[i].t <= 0) {
+        const d = delayedSpawns[i];
+        spawnFoot(d.target, d.side, d.angle, "sneaker");
+        delayedSpawns.splice(i, 1);
+      }
+    }
+
+    if (state === "play") {
+      time += dt;
+      difficulty = clamp(time / 50, 0, 1);
+
+      // movement
+      let ix = 0, iy = 0;
+      if (keys["arrowleft"] || keys["a"]) ix -= 1;
+      if (keys["arrowright"] || keys["d"]) ix += 1;
+      if (keys["arrowup"] || keys["w"]) iy -= 1;
+      if (keys["arrowdown"] || keys["s"]) iy += 1;
+      if (joy.active || (isTouch && (joy.dx || joy.dy))) {
+        ix += joy.dx;
+        iy += joy.dy;
+      }
+      const il = Math.hypot(ix, iy);
+      if (il > 1) { ix /= il; iy /= il; }
+
+      player.boost = Math.max(0, player.boost - dt);
+      player.shield = Math.max(0, player.shield - dt);
+      const mul = player.boost > 0 ? 1.65 : 1;
+      const acc = player.baseSpeed * 7 * mul;
+      const maxS = player.baseSpeed * mul;
+      if (il > 0.05) {
+        player.vx += ix * acc * dt;
+        player.vy += iy * acc * dt;
+        player.angle = Math.atan2(player.vy, player.vx);
+      }
+      // friction
+      const fr = Math.pow(0.0008, dt);
+      player.vx *= fr;
+      player.vy *= fr;
+      const spd = Math.hypot(player.vx, player.vy);
+      if (spd > maxS) {
+        player.vx = (player.vx / spd) * maxS;
+        player.vy = (player.vy / spd) * maxS;
+      }
+
+      player.x += player.vx * dt;
+      player.y += player.vy * dt;
+      const pad = player.r + 4;
+      player.x = clamp(player.x, pad, cssW - pad);
+      player.y = clamp(player.y, pad, cssH - pad);
+
+      player.trail.push({ x: player.x, y: player.y, life: 0.28 });
+      if (player.trail.length > 18) player.trail.shift();
+      for (const tr of player.trail) tr.life -= dt;
+
+      // pickups
+      nextPickupIn -= dt;
+      if (nextPickupIn <= 0) {
+        spawnPickup();
+        nextPickupIn = 8 + rand(0, 6);
+      }
+      for (let i = pickups.length - 1; i >= 0; i--) {
+        const p = pickups[i];
+        p.t += dt;
+        p.life -= dt;
+        if (p.life <= 0) { pickups.splice(i, 1); continue; }
+        if (dist(p.x, p.y, player.x, player.y) < player.r + 16) {
+          if (p.kind === "speed") player.boost = 4.2;
+          else player.shield = 8;
+          sfxPickup();
+          for (let k = 0; k < 14; k++) {
+            const a = (k / 14) * Math.PI * 2;
+            particles.push({
+              x: p.x, y: p.y,
+              vx: Math.cos(a) * 120, vy: Math.sin(a) * 120,
+              life: 0.4, max: 0.4, r: 3,
+              color: p.kind === "speed" ? "#5ce0ff" : "#ffd24a",
+              kind: "spark"
+            });
+          }
+          pickups.splice(i, 1);
+        }
+      }
+
+      // spawn stomps
+      walkSweepIn -= dt;
+      if (walkSweepIn <= 0 && time > 14) {
+        spawnWalkSweep();
+        walkSweepIn = 18 + rand(0, 8) - difficulty * 4;
+      }
+
+      const living = feet.filter(f => f.phase === "warn" || f.phase === "slam").length;
+      nextStompIn -= dt;
+      if (nextStompIn <= 0 && living < maxFeet()) {
+        spawnFoot(predictTarget());
+        nextStompIn = stompInterval() * rand(0.7, 1.15);
+        if (living + 1 < maxFeet() && Math.random() < 0.35 + difficulty * 0.25) {
+          nextStompIn = Math.min(nextStompIn, 0.35);
+        }
+      }
+
+      // update feet
+      for (let i = feet.length - 1; i >= 0; i--) {
+        const f = feet[i];
+        f.t += dt;
+        if (f.phase === "warn") {
+          if (!f.warned && f.t > 0.05) { f.warned = true; if (Math.random() < 0.4) sfxWarn(); }
+          if (f.t >= f.warnT) {
+            f.phase = "slam";
+            f.t = 0;
+          }
+        } else if (f.phase === "slam") {
+          if (f.t >= f.slamT) {
+            f.phase = "plant";
+            f.t = 0;
+            f.hit = true;
+            shake = Math.max(shake, 14 + difficulty * 6);
+            flash = Math.max(flash, 0.18);
+            sfxStomp();
+            spawnImpactParticles(f);
+            if (pointInSole(player.x, player.y, f)) {
+              if (player.shield > 0) {
+                player.shield = 0;
+                sfxShield();
+                flash = 0.35;
+                for (let k = 0; k < 18; k++) {
+                  const a = (k / 18) * Math.PI * 2;
+                  particles.push({
+                    x: player.x, y: player.y,
+                    vx: Math.cos(a) * 200, vy: Math.sin(a) * 200,
+                    life: 0.4, max: 0.4, r: 4,
+                    color: "#ffd24a", kind: "spark"
+                  });
+                }
+              } else {
+                gameOver();
+              }
+            }
+          }
+        } else if (f.phase === "plant") {
+          if (f.t >= f.plantT) {
+            f.phase = "lift";
+            f.t = 0;
+          }
+        } else if (f.phase === "lift") {
+          if (f.t >= f.liftT) feet.splice(i, 1);
+        }
+      }
+    } else if (state === "over") {
+      overTimer += dt;
+    }
+
+    // particles always
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.kind === "dust") {
+        p.vx *= 0.9;
+        p.vy *= 0.9;
+        p.vy += 40 * dt;
+      }
+    }
+
+    shake *= Math.pow(0.04, dt);
+    if (shake < 0.2) shake = 0;
+    flash = Math.max(0, flash - dt * 2.2);
+  }
+
+  // ---------- Draw feet / soles ----------
+  function drawShadow(f) {
+    let alpha = 0, scale = 1;
+    if (f.phase === "warn") {
+      const u = clamp(f.t / f.warnT, 0, 1);
+      scale = lerp(0.25, 1, easeOut(u));
+      alpha = lerp(0.15, 0.55, u);
+      // pulse near impact
+      if (u > 0.7) alpha += Math.sin(f.t * 28) * 0.08;
+    } else if (f.phase === "slam") {
+      const u = clamp(f.t / f.slamT, 0, 1);
+      scale = 1;
+      alpha = lerp(0.55, 0.4, u);
+    } else if (f.phase === "plant") {
+      alpha = 0.35;
+    } else {
+      const u = clamp(f.t / f.liftT, 0, 1);
+      alpha = 0.35 * (1 - u);
+      scale = 1;
+    }
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    ctx.rotate(f.angle);
+    ctx.scale(1, 1);
+    ctx.fillStyle = "rgba(0,0,0," + alpha + ")";
+    ctx.beginPath();
+    ctx.ellipse(4, 6, f.wid * 0.52 * scale, f.len * 0.52 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (f.phase === "warn") {
+      const u = clamp(f.t / f.warnT, 0, 1);
+      ctx.strokeStyle = "rgba(220,40,40," + (0.35 + u * 0.5) + ")";
+      ctx.lineWidth = 3;
+      ctx.setLineDash([8, 6]);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, f.wid * 0.52 * scale, f.len * 0.52 * scale, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // shrinking timer ring
+      ctx.strokeStyle = "rgba(255,80,60," + (0.5 + u * 0.5) + ")";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, f.wid * 0.62 * (1.15 - u * 0.15), f.len * 0.62 * (1.15 - u * 0.15), 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+  function easeIn(t) { return t * t * t; }
+
+  function footHeight(f) {
+    if (f.phase === "warn") return 1;
+    if (f.phase === "slam") return 1 - easeIn(clamp(f.t / f.slamT, 0, 1));
+    if (f.phase === "plant") return 0;
+    return easeOut(clamp(f.t / f.liftT, 0, 1));
+  }
+
+  function drawSole(f) {
+    const h = footHeight(f);
+    if (f.phase === "warn") return;
+    const squash = f.phase === "plant" ? 1 : lerp(1, 1.08, h);
+    const scale = lerp(1, 1.55, h);
+    const alpha = f.phase === "lift" ? 1 - clamp(f.t / f.liftT, 0, 1) * 0.15 : 1;
+    const liftOff = h * 28;
+
+    ctx.save();
+    ctx.translate(f.x, f.y - liftOff);
+    ctx.rotate(f.angle);
+    ctx.scale((f.isLeft ? 1 : -1) * scale * (2 - squash), scale * squash);
+    ctx.globalAlpha = alpha;
+
+    const hw = f.wid / 2;
+    const hl = f.len / 2;
+
+    // sole path (sneaker/boot outline)
+    function solePath(c, inset) {
+      const w = hw - inset, l = hl - inset;
+      c.beginPath();
+      // heel (bottom) rounded, toe (top) slightly narrower
+      c.moveTo(-w * 0.85, l * 0.55);
+      c.quadraticCurveTo(-w * 0.95, l * 0.15, -w * 0.78, -l * 0.15);
+      c.quadraticCurveTo(-w * 0.7, -l * 0.55, -w * 0.45, -l * 0.85);
+      c.quadraticCurveTo(0, -l * 1.05, w * 0.45, -l * 0.85);
+      c.quadraticCurveTo(w * 0.7, -l * 0.55, w * 0.78, -l * 0.15);
+      c.quadraticCurveTo(w * 0.95, l * 0.15, w * 0.85, l * 0.55);
+      c.quadraticCurveTo(w * 0.75, l * 0.95, 0, l * 0.98);
+      c.quadraticCurveTo(-w * 0.75, l * 0.95, -w * 0.85, l * 0.55);
+      c.closePath();
+    }
+
+    // drop shadow already drawn; soft contact
+    ctx.fillStyle = "rgba(0,0,0,0.2)";
+    ctx.translate(3, 5);
+    solePath(ctx, 0);
+    ctx.fill();
+    ctx.translate(-3, -5);
+
+    const isSneaker = f.style === "sneaker";
+    // midsole / outer
+    ctx.fillStyle = isSneaker ? "#1a1a1e" : "#2a1c12";
+    solePath(ctx, 0);
+    ctx.fill();
+
+    // colored midsole stripe
+    ctx.save();
+    solePath(ctx, 3);
+    ctx.clip();
+    ctx.fillStyle = isSneaker ? "#f2f0ea" : "#5a3a22";
+    solePath(ctx, 5);
+    ctx.fill();
+
+    // heel block
+    ctx.fillStyle = isSneaker ? "#222226" : "#1a120c";
+    ctx.beginPath();
+    ctx.ellipse(0, hl * 0.58, hw * 0.72, hl * 0.38, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // accent color
+    const accent = isSneaker ? "#e23b3b" : "#c9a227";
+    ctx.fillStyle = accent;
+    ctx.fillRect(-hw * 0.7, hl * 0.22, hw * 1.4, 7);
+    // swoosh-like mark on midfoot
+    if (isSneaker) {
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 6;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(-hw * 0.15, hl * 0.05);
+      ctx.quadraticCurveTo(hw * 0.1, -hl * 0.15, hw * 0.45, -hl * 0.05);
+      ctx.stroke();
+    }
+
+    // tread
+    ctx.strokeStyle = isSneaker ? "rgba(20,20,24,0.55)" : "rgba(20,12,8,0.5)";
+    ctx.lineWidth = 2.2;
+    // herringbone on forefoot
+    for (let i = 0; i < 7; i++) {
+      const y = -hl * 0.78 + i * (hl * 0.12);
+      const tw = hw * (0.45 + i * 0.04);
+      ctx.beginPath();
+      ctx.moveTo(-tw, y - 4);
+      ctx.lineTo(-4, y + 3);
+      ctx.moveTo(tw, y - 4);
+      ctx.lineTo(4, y + 3);
+      ctx.stroke();
+    }
+    // circular treads on heel
+    ctx.fillStyle = isSneaker ? "rgba(40,40,48,0.8)" : "rgba(30,20,14,0.7)";
+    const circles = [[-hw * 0.32, hl * 0.62, 10], [hw * 0.32, hl * 0.62, 10], [0, hl * 0.78, 8], [0, hl * 0.48, 8]];
+    circles.forEach(c => {
+      ctx.beginPath();
+      ctx.arc(c[0], c[1], c[2], 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.35)";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    });
+
+    // toe bumper
+    ctx.strokeStyle = isSneaker ? "#d8d4cc" : "#3a2818";
+    ctx.lineWidth = 8;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.ellipse(0, -hl * 0.72, hw * 0.42, hl * 0.16, 0, Math.PI, Math.PI * 2);
+    ctx.stroke();
+
+    // brand circle (un-flip so the letter is never backwards)
+    ctx.fillStyle = isSneaker ? "#e23b3b" : "#c9a227";
+    ctx.beginPath();
+    ctx.arc(0, hl * 0.08, 9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.save();
+    if (!f.isLeft) ctx.scale(-1, 1);
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 9px Trebuchet MS, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(isSneaker ? "S" : "B", 0, hl * 0.08 + 0.5);
+    ctx.restore();
+
+    ctx.restore(); // clip
+
+    // outline
+    ctx.strokeStyle = isSneaker ? "#0c0c0e" : "#120c08";
+    ctx.lineWidth = 3;
+    solePath(ctx, 0);
+    ctx.stroke();
+
+    // glossy highlight
+    ctx.fillStyle = "rgba(255,255,255,0.14)";
+    ctx.beginPath();
+    ctx.ellipse(-hw * 0.25, -hl * 0.35, hw * 0.28, hl * 0.22, -0.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ---------- Draw player / fx / ui ----------
+  function drawPlayer() {
+    // trail
+    for (const tr of player.trail) {
+      if (tr.life <= 0) continue;
+      const a = tr.life / 0.28;
+      ctx.fillStyle = player.boost > 0
+        ? "rgba(80,220,255," + (a * 0.35) + ")"
+        : "rgba(255,230,80," + (a * 0.3) + ")";
+      ctx.beginPath();
+      ctx.arc(tr.x, tr.y, player.r * (0.4 + a * 0.5), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const glow = player.boost > 0 ? "rgba(80,220,255,0.55)" : "rgba(255,220,60,0.5)";
+    const col = player.boost > 0 ? "#9cecff" : "#ffe566";
+    const inner = "#fffce8";
+
+    // glow
+    const g = ctx.createRadialGradient(player.x, player.y, 0, player.x, player.y, player.r * 3.4);
+    g.addColorStop(0, glow);
+    g.addColorStop(1, "rgba(255,220,60,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r * 3.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // body
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = inner;
+    ctx.beginPath();
+    ctx.arc(player.x - player.r * 0.25, player.y - player.r * 0.28, player.r * 0.42, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(80,50,0,0.35)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, player.r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // shield
+    if (player.shield > 0 && player.alive) {
+      const pulse = 1 + Math.sin(time * 8) * 0.06;
+      ctx.strokeStyle = "rgba(255,210,70," + (0.55 + Math.sin(time * 8) * 0.2) + ")";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(player.x, player.y, player.r * 2.1 * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(255,255,200,0.25)";
+      ctx.lineWidth = 6;
+      ctx.stroke();
+    }
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      const a = clamp(p.life / (p.max || 0.5), 0, 1);
+      if (p.kind === "ring") {
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.angle || 0);
+        ctx.strokeStyle = "rgba(255,255,230," + (a * 0.5) + ")";
+        ctx.lineWidth = 3 * a;
+        const rr = p.r + (p.grow || 40) * (1 - a);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rr, rr * (p.aspect || 1), 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.globalAlpha = a;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r * (p.kind === "dust" ? (0.6 + a) : 1), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+
+  function drawJoystick() {
+    if (!isTouch && !joy.active) return;
+    const r = 56;
+    const bx = 28 + r + getSafe("left");
+    const by = cssH - 28 - r - getSafe("bottom");
+    let ox = joy.active ? joy.ox : bx;
+    let oy = joy.active ? joy.oy : by;
+    // if joystick was created mid-screen, use that; otherwise hint at corner
+    if (!joy.active) { ox = bx; oy = by; }
+    ctx.save();
+    ctx.globalAlpha = joy.active ? 0.7 : 0.32;
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath();
+    ctx.arc(ox, oy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.5)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    const knx = joy.active ? joy.x : ox;
+    const kny = joy.active ? joy.y : oy;
+    ctx.fillStyle = "rgba(255,230,80,0.85)";
+    ctx.beginPath();
+    ctx.arc(knx, kny, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(80,50,0,0.4)";
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawMute() {
+    const { x, y, r } = muteBtn;
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = "#fff";
+    // speaker
+    ctx.beginPath();
+    ctx.moveTo(x - 7, y - 5);
+    ctx.lineTo(x - 2, y - 5);
+    ctx.lineTo(x + 4, y - 10);
+    ctx.lineTo(x + 4, y + 10);
+    ctx.lineTo(x - 2, y + 5);
+    ctx.lineTo(x - 7, y + 5);
+    ctx.closePath();
+    ctx.fill();
+    if (muted) {
+      ctx.strokeStyle = "#ff6b6b";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(x - 11, y - 11);
+      ctx.lineTo(x + 11, y + 11);
+      ctx.stroke();
+    } else {
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(x + 5, y, 6, -0.6, 0.6);
+      ctx.stroke();
+    }
+  }
+
+  function fmtTime(t) {
+    const m = Math.floor(t / 60);
+    const s = t % 60;
+    return m > 0 ? m + ":" + s.toFixed(2).padStart(5, "0") : s.toFixed(2) + "s";
+  }
+
+  function drawHUD() {
+    const top = muteBtn.y;
+    ctx.save();
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.font = "bold 22px Trebuchet MS, Segoe UI, sans-serif";
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fillText(fmtTime(time), 22, top + 1);
+    ctx.fillStyle = "#fff8d0";
+    ctx.fillText(fmtTime(time), 20, top);
+    ctx.font = "14px Trebuchet MS, Segoe UI, sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    ctx.fillText("BEST  " + fmtTime(best), 20, top + 22);
+
+    let badgeY = top + 48;
+    if (player.boost > 0) {
+      drawBadge(20, badgeY, "SPEED " + player.boost.toFixed(1) + "s", "#5ce0ff");
+      badgeY += 26;
+    }
+    if (player.shield > 0) {
+      drawBadge(20, badgeY, "SHIELD " + player.shield.toFixed(1) + "s", "#ffd24a");
+    }
+    ctx.restore();
+  }
+
+  function drawBadge(x, y, text, color) {
+    ctx.font = "bold 12px Trebuchet MS, sans-serif";
+    const tw = ctx.measureText(text).width;
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    roundRect(ctx, x, y - 10, tw + 16, 20, 8);
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x + 8, y);
+  }
+
+  function drawPickups() {
+    for (const p of pickups) {
+      const bob = Math.sin(p.t * 5) * 4;
+      const pr = 12;
+      const col = p.kind === "speed" ? "#5ce0ff" : "#ffd24a";
+      const gg = ctx.createRadialGradient(p.x, p.y + bob, 0, p.x, p.y + bob, 22);
+      gg.addColorStop(0, col);
+      gg.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = gg;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y + bob, 22, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y + bob, pr, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 13px Trebuchet MS, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(p.kind === "speed" ? ">>" : "O", p.x, p.y + bob + (p.kind === "speed" ? 0 : 1));
+    }
+  }
+
+  function wrapText(text, x, y, maxW, lineH) {
+    const words = text.split(" ");
+    let line = "", yy = y;
+    for (const w of words) {
+      const test = line ? line + " " + w : w;
+      if (ctx.measureText(test).width > maxW) {
+        ctx.fillText(line, x, yy);
+        line = w;
+        yy += lineH;
+      } else line = test;
+    }
+    if (line) ctx.fillText(line, x, yy);
+    return yy;
+  }
+
+  function panel(cx, cy, w, h) {
+    ctx.fillStyle = "rgba(8, 16, 10, 0.72)";
+    ctx.strokeStyle = "rgba(255, 230, 100, 0.22)";
+    ctx.lineWidth = 2;
+    roundRect(ctx, cx - w / 2, cy - h / 2, w, h, 18);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function drawMenu() {
+    ctx.fillStyle = "rgba(8, 18, 10, 0.38)";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const cx = cssW / 2;
+    const titleSize = clamp(Math.min(cssW * 0.12, cssH * 0.1), 40, 86);
+    const cardW = Math.min(cssW - 32, 560);
+    const cardH = clamp(cssH * 0.56, 320, 460);
+    const cy = cssH * 0.48;
+    panel(cx, cy, cardW, cardH);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    const top = cy - cardH / 2;
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.55)";
+    ctx.shadowBlur = 14;
+    ctx.fillStyle = "#ffe566";
+    ctx.font = "800 " + titleSize + "px Trebuchet MS, Segoe UI, Arial Black, sans-serif";
+    ctx.fillText("DOT ESCAPE", cx, top + titleSize * 0.9);
+    ctx.restore();
+
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.font = "18px Trebuchet MS, sans-serif";
+    ctx.fillText("Don't get smushed!", cx, top + titleSize * 1.35);
+
+    ctx.font = "15px Trebuchet MS, sans-serif";
+    ctx.fillStyle = "rgba(255,240,200,0.9)";
+    const bodyY = top + titleSize * 1.35 + 36;
+    wrapText("Giant sneakers are stomping the town. Watch the growing shadows, dash out of the way, and grab speed boosts or shields.", cx, bodyY, cardW - 64, 22);
+
+    ctx.font = "15px Trebuchet MS, sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,0.8)";
+    const ctrlY = cy + cardH * 0.12;
+    ctx.fillText(isTouch ? "Drag anywhere or use the joystick to move" : "WASD or Arrow Keys to move   ·   M to mute", cx, ctrlY);
+    ctx.fillText("Best: " + fmtTime(best), cx, ctrlY + 24);
+
+    const pulse = 0.7 + Math.sin(startPulse * 4) * 0.3;
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = "#ffe566";
+    ctx.font = "bold 22px Trebuchet MS, sans-serif";
+    ctx.fillText(isTouch ? "TAP TO START" : "PRESS SPACE or TAP TO START", cx, top + cardH - 36);
+    ctx.globalAlpha = 1;
+  }
+
+  function drawGameOver() {
+    ctx.fillStyle = "rgba(20, 6, 6, 0.45)";
+    ctx.fillRect(0, 0, cssW, cssH);
+    const cx = cssW / 2;
+    const cy = cssH * 0.46;
+    const size = clamp(Math.min(cssW * 0.13, cssH * 0.1), 44, 92);
+    const cardW = Math.min(cssW - 32, 520);
+    const cardH = clamp(cssH * 0.42, 240, 340);
+    panel(cx, cy, cardW, cardH);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.save();
+    ctx.shadowColor = "rgba(120,0,0,0.7)";
+    ctx.shadowBlur = 18;
+    ctx.font = "800 " + size + "px Trebuchet MS, Arial Black, sans-serif";
+    ctx.fillStyle = "#ff4d4d";
+    const pop = 1 + Math.max(0, 0.2 - overTimer) * 2;
+    ctx.translate(cx, cy - cardH * 0.22);
+    ctx.scale(pop, pop);
+    ctx.fillText("SMUSHED!", 0, 0);
+    ctx.restore();
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#fff8d0";
+    ctx.font = "22px Trebuchet MS, sans-serif";
+    ctx.fillText("Survived  " + fmtTime(time), cx, cy + 8);
+    ctx.font = "16px Trebuchet MS, sans-serif";
+    ctx.fillStyle = time >= best - 0.001 ? "#ffe566" : "rgba(255,255,255,0.85)";
+    ctx.fillText((time >= best - 0.001 && time > 0 ? "NEW BEST!  " : "Best  ") + fmtTime(best), cx, cy + 40);
+
+    if (overTimer > 0.4) {
+      const pulse = 0.7 + Math.sin(startPulse * 4) * 0.3;
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = "#ffe566";
+      ctx.font = "bold 20px Trebuchet MS, sans-serif";
+      ctx.fillText(isTouch ? "TAP TO RETRY" : "PRESS SPACE or TAP TO RETRY", cx, cy + cardH / 2 - 32);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function draw() {
+    const sx = shake ? (Math.random() - 0.5) * shake : 0;
+    const sy = shake ? (Math.random() - 0.5) * shake : 0;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    if (groundCanvas) {
+      ctx.drawImage(groundCanvas, 0, 0, cssW, cssH);
+    } else {
+      ctx.fillStyle = "#4a8a42";
+      ctx.fillRect(0, 0, cssW, cssH);
+    }
+
+    // shadows first, then pickups, player, then soles on top
+    for (const f of feet) drawShadow(f);
+    drawPickups();
+    if (state !== "menu") drawPlayer();
+    else {
+      // preview dot on menu
+      const px = cssW * 0.5, py = cssH * 0.55;
+      // only if there's room - actually menu covers this. Draw a little demo foot + dot behind the overlay? We'll draw after ground, then overlay. Skip.
+    }
+    drawParticles();
+    // soles above player (they're giant, overlapping)
+    // sort by phase so planted are consistent, lifting last
+    const order = feet.slice().sort((a, b) => {
+      const ha = footHeight(a), hb = footHeight(b);
+      return hb - ha;
+    });
+    for (const f of order) drawSole(f);
+
+    ctx.restore();
+
+    if (flash > 0) {
+      ctx.fillStyle = "rgba(255,255,240," + (flash * 0.45) + ")";
+      ctx.fillRect(0, 0, cssW, cssH);
+    }
+
+    if (state === "play") drawHUD();
+    if (state === "menu") drawMenu();
+    if (state === "over") {
+      drawHUD();
+      drawGameOver();
+    }
+    drawJoystick();
+    drawMute();
+  }
+
+  // ---------- Loop ----------
+  let last = 0;
+  function loop(ts) {
+    if (!last) last = ts;
+    let dt = (ts - last) / 1000;
+    last = ts;
+    if (dt > 0.05) dt = 0.05;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- Input ----------
+  function keyOf(e) { return (e.key || "").toLowerCase(); }
+
+  function toggleMute() {
+    muted = !muted;
+    storageSet(STORAGE_MUTE, muted ? "1" : "0");
+    if (!muted) { try { ensureAudio(); } catch (e) {} }
+  }
+
+  function hitMute(x, y) {
+    return dist(x, y, muteBtn.x, muteBtn.y) <= muteBtn.r + 8;
+  }
+
+  function tryStartOrRetry() {
+    if (state === "menu") startGame();
+    else if (state === "over" && overTimer > 0.35) startGame();
+  }
+
+  window.addEventListener("keydown", (e) => {
+    const k = keyOf(e);
+    keys[k] = true;
+    if (k === "m") toggleMute();
+    if (k === " " || k === "enter" || k === "spacebar") {
+      try { e.preventDefault(); } catch (err) {}
+      try { ensureAudio(); } catch (err) {}
+      tryStartOrRetry();
+    }
+    if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) {
+      try { e.preventDefault(); } catch (err) {}
+    }
+  }, { passive: false });
+
+  window.addEventListener("keyup", (e) => {
+    keys[keyOf(e)] = false;
+  });
+
+  function setJoy(x, y) {
+    const maxR = 56;
+    let dx = x - joy.ox;
+    let dy = y - joy.oy;
+    const l = Math.hypot(dx, dy);
+    if (l > maxR) { dx = dx / l * maxR; dy = dy / l * maxR; }
+    joy.x = joy.ox + dx;
+    joy.y = joy.oy + dy;
+    joy.dx = dx / maxR;
+    joy.dy = dy / maxR;
+  }
+
+  function canvasPoint(e, touch) {
+    const rect = canvas.getBoundingClientRect();
+    const src = touch || e;
+    return { x: src.clientX - rect.left, y: src.clientY - rect.top };
+  }
+
+  function pickTouch(e, id) {
+    const lists = [e.touches, e.changedTouches, e.targetTouches];
+    for (let i = 0; i < lists.length; i++) {
+      const list = lists[i];
+      if (!list) continue;
+      for (let j = 0; j < list.length; j++) {
+        if (id == null || list[j].identifier === id) return list[j];
+      }
+    }
+    return null;
+  }
+
+  let lastDownAt = 0;
+  let lastStartAt = 0;
+  let muteLockUntil = 0;
+
+  function beginPointer(x, y, id, fromTouch) {
+    const now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+    // Ignore a duplicate down from a second event model on the same tap
+    if (joy.active && now - lastDownAt < 80) return;
+    lastDownAt = now;
+    if (fromTouch) isTouch = true;
+
+    // Audio only after a tap, and never block starting
+    try { ensureAudio(); } catch (err) {}
+
+    if (now < muteLockUntil) {
+      // just released mute; don't also start/steer
+    } else if (hitMute(x, y)) {
+      toggleMute();
+      muteLockUntil = now + 400;
+      return;
+    }
+
+    if (state === "menu" || (state === "over" && overTimer > 0.35)) {
+      tryStartOrRetry();
+      lastStartAt = now;
+    }
+
+    if (!joy.active) {
+      joy.active = true;
+      joy.pointerId = id;
+      joy.ox = x;
+      joy.oy = y;
+      setJoy(x, y);
+    }
+  }
+
+  function movePointer(x, y, id) {
+    if (!joy.active) return;
+    if (id != null && joy.pointerId != null && id !== joy.pointerId) return;
+    setJoy(x, y);
+  }
+
+  function endPointer(id, all) {
+    if (!joy.active) return;
+    if (!all && id != null && joy.pointerId != null && id !== joy.pointerId) return;
+    joy.active = false;
+    joy.pointerId = null;
+    joy.dx = 0;
+    joy.dy = 0;
+  }
+
+  function swallow(e) {
+    try { e.preventDefault(); } catch (err) {}
+    try { if (e.stopPropagation) e.stopPropagation(); } catch (err) {}
+  }
+
+  function onPointerDown(e) {
+    if (e.pointerType === "touch" || e.pointerType === "pen") isTouch = true;
+    swallow(e);
+    const pt = canvasPoint(e);
+    beginPointer(pt.x, pt.y, e.pointerId, e.pointerType === "touch");
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+  }
+
+  function onPointerMove(e) {
+    if (!joy.active) return;
+    swallow(e);
+    const pt = canvasPoint(e);
+    movePointer(pt.x, pt.y, e.pointerId);
+  }
+
+  function onPointerUp(e) {
+    swallow(e);
+    endPointer(e.pointerId, false);
+  }
+
+  function onTouchStart(e) {
+    isTouch = true;
+    swallow(e);
+    const t = pickTouch(e, null);
+    if (!t) return;
+    const pt = canvasPoint(e, t);
+    beginPointer(pt.x, pt.y, t.identifier, true);
+  }
+
+  function onTouchMove(e) {
+    swallow(e);
+    const t = pickTouch(e, joy.pointerId);
+    if (!t) return;
+    const pt = canvasPoint(e, t);
+    movePointer(pt.x, pt.y, t.identifier);
+  }
+
+  function onTouchEnd(e) {
+    swallow(e);
+    // If another finger remains, keep going with it
+    if (e.touches && e.touches.length > 0) {
+      let still = false;
+      for (let i = 0; i < e.touches.length; i++) {
+        if (joy.pointerId == null || e.touches[i].identifier === joy.pointerId) {
+          still = true;
+          break;
+        }
+      }
+      if (still) return;
+    }
+    const t = pickTouch(e, joy.pointerId);
+    endPointer(t ? t.identifier : joy.pointerId, !t);
+  }
+
+  function onClick(e) {
+    // Fallback for browsers that only deliver click (or swallowed pointer/touch)
+    const now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+    if (now - lastDownAt < 500 || now - lastStartAt < 500) return;
+    const pt = canvasPoint(e);
+    if (hitMute(pt.x, pt.y)) {
+      toggleMute();
+      muteLockUntil = now + 400;
+      return;
+    }
+    try { ensureAudio(); } catch (err) {}
+    tryStartOrRetry();
+    lastStartAt = now;
+  }
+
+  const listenOpts = { passive: false, capture: true };
+  const targets = [canvas, document, window];
+  targets.forEach(function (el) {
+    el.addEventListener("pointerdown", onPointerDown, listenOpts);
+    el.addEventListener("pointermove", onPointerMove, listenOpts);
+    el.addEventListener("pointerup", onPointerUp, listenOpts);
+    el.addEventListener("pointercancel", onPointerUp, listenOpts);
+    el.addEventListener("touchstart", onTouchStart, listenOpts);
+    el.addEventListener("touchmove", onTouchMove, listenOpts);
+    el.addEventListener("touchend", onTouchEnd, listenOpts);
+    el.addEventListener("touchcancel", onTouchEnd, listenOpts);
+  });
+  canvas.addEventListener("click", onClick, listenOpts);
+  document.addEventListener("click", onClick, listenOpts);
+
+  // Stop Android Chrome from scrolling/zooming the page behind the game
+  document.addEventListener("gesturestart", swallow, listenOpts);
+  document.addEventListener("contextmenu", swallow, listenOpts);
+
+  window.addEventListener("resize", resize);
+  window.addEventListener("orientationchange", function () { setTimeout(resize, 80); });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", resize);
+  }
+
+  try {
+    if (navigator.maxTouchPoints > 0 || window.matchMedia("(pointer: coarse)").matches) {
+      isTouch = true;
+    }
+  } catch (e) {}
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) endPointer(null, true);
+  });
+
+  // Snapshot hook used by the headless mobile test; harmless in play
+  try {
+    window.DOT_ESCAPE = {
+      snapshot: function () {
+        return {
+          state: state,
+          x: player.x,
+          y: player.y,
+          vx: player.vx,
+          vy: player.vy,
+          dx: joy.dx,
+          dy: joy.dy,
+          joy: joy.active,
+          time: time,
+          w: cssW,
+          h: cssH
+        };
+      }
+    };
+  } catch (e) {}
+
+  resize();
+  resetGame();
+  state = "menu";
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
